@@ -353,9 +353,35 @@ let private bumpVersions (plan : Plan) : Change list * string option =
 
     changes, drift
 
+/// Whether the analyzers have to be published again for this bump. The SDK loads any analyzer built
+/// against its own major.minor, so the package that is already on NuGet keeps working after a patch.
+/// Unless that patch moves FSharp.Core or FCS: those are exact pins, and FCS promises no binary
+/// compatibility between versions.
+let private needsRelease (changes : Change list) : bool =
+    changes
+    |> List.exists (fun change ->
+        let from = NuGetVersion.Parse change.From
+        let target = NuGetVersion.Parse change.To
+
+        if change.Package = sdkPackage then
+            from.Major <> target.Major || from.Minor <> target.Minor
+        elif change.Package = "FSharp.Core" || change.Package = "FSharp.Compiler.Service" then
+            from <> target
+        else
+            false
+    )
+
 // ---------------------------------------------------------------------------------------------
 // the changelog
 // ---------------------------------------------------------------------------------------------
+
+/// The section of CHANGELOG.md this run wrote. Merging one publishes it, see release.yml.
+type Release =
+    {
+        Version : string
+        Date : string
+        Section : string
+    }
 
 let private releaseHeaderRegex = Regex @"^##\s+\[?(?<name>[^\]\s]+)\]?"
 
@@ -371,7 +397,7 @@ let private sectionEnd (lines : ResizeArray<string>) (start : int) =
 
     index
 
-/// Every SDK bump this repository has shipped was a minor, whatever else rode along with it.
+/// An SDK bump that needs a release is a minor, whatever else rides along with it.
 let private nextReleaseVersion (released : string) =
     let parts = released.Split '.'
     $"%s{parts.[0]}.%i{int parts.[1] + 1}.0"
@@ -419,9 +445,9 @@ let private appendToChangedSection (lines : ResizeArray<string>) (sectionStart :
 
     lines.InsertRange (insertAt, separator @ [ "### Changed" ; "" ; entry ; "" ])
 
-/// Rewrites CHANGELOG.md and answers with the version, the date and the lines of the section the
-/// entry landed in, which is what the pull request body has to show the reviewer.
-let private writeChangelog (plan : Plan) (pullRequest : int) =
+/// Rewrites CHANGELOG.md and answers with the section the entry landed in, which is what the pull
+/// request body has to show the reviewer.
+let private writeChangelog (plan : Plan) (pullRequest : int) : Release =
     let lines = ResizeArray (File.ReadAllLines changelogFile)
 
     let headers =
@@ -469,20 +495,17 @@ let private writeChangelog (plan : Plan) (pullRequest : int) =
         |> Seq.map (fun index -> lines.[index])
         |> String.concat "\n"
 
-    release, date, section.Trim ()
+    {
+        Version = release
+        Date = date
+        Section = section.Trim ()
+    }
 
 // ---------------------------------------------------------------------------------------------
 // the pull request body
 // ---------------------------------------------------------------------------------------------
 
-let private renderBody
-    (plan : Plan)
-    (changes : Change list)
-    (drift : string option)
-    (release : string)
-    (date : string)
-    (section : string)
-    =
+let private renderBody (plan : Plan) (changes : Change list) (drift : string option) (release : Release option) =
     let table =
         changes
         |> List.map (fun change -> $"| `%s{change.Package}` | `%s{change.From}` | `%s{change.To}` |")
@@ -497,6 +520,12 @@ let private renderBody
 
             $"\n> [!IMPORTANT]\n> %s{drift} %s{correction}\n"
 
+    let changelog =
+        match release with
+        | Some release -> $"## CHANGELOG.md, %s{release.Version} - %s{release.Date}\n\n%s{release.Section}"
+        | None ->
+            $"## No release\n\nThe SDK loads analyzers built against the same major and minor version, and `FSharp.Core` and `FSharp.Compiler.Service` did not change. The published package keeps working with `%s{plan.Version}`, so `CHANGELOG.md` is left alone."
+
     $"""Opened by [`bump-analyzers-sdk.yml`](https://github.com/%s{repository}/blob/%s{baseBranch}/.github/workflows/bump-analyzers-sdk.yml). It is a first attempt, not a verdict: read the upstream notes and watch CI before merging.
 
 Upstream release notes: <https://github.com/%s{upstream}/releases/tag/v%s{plan.Version}>
@@ -507,9 +536,7 @@ Upstream release notes: <https://github.com/%s{upstream}/releases/tag/v%s{plan.V
 
 `FSharp.Core` and `FSharp.Compiler.Service` are not chosen here, they are read from the `<dependencies>` of the new SDK nuspec. The last row is the tool manifest entry in `.config/dotnet-tools.json`, the rest are `Directory.Packages.props`.
 %s{warning}
-## CHANGELOG.md, %s{release} - %s{date}
-
-%s{section}
+%s{changelog}
 
 CI does not start by itself for a pull request opened with `GITHUB_TOKEN`, so the workflow dispatches `ci.yml` on this branch instead.
 """
@@ -575,7 +602,7 @@ let private openPullRequest (plan : Plan) : int =
                 "--title"
                 plan.Title
                 "--body"
-                "Writing the details, the next commit fills this in. If this is still all you see, the run that opened this pull request did not finish: close it and the next run will open a fresh one."
+                "Writing the details, the rest of this run fills this in. If this is still all you see, the run that opened this pull request did not finish: close it and the next run will open a fresh one."
                 "--label"
                 "dependencies"
                 "--label"
@@ -609,10 +636,10 @@ let private closeSuperseded (pullRequest : int) =
         gh [ "pr" ; "close" ; number ; "--delete-branch" ]
     )
 
-/// The other half of openPullRequest: the second commit, the body that could not be written before
-/// the number existed, and the CI run that GitHub will not start on its own. A dry run prints the
-/// body and leaves it there.
-let private finishPullRequest (plan : Plan) (pullRequest : int) (body : string) =
+/// The other half of openPullRequest: the second commit when there is a release to describe, the body
+/// that could not be written before the number existed, and the CI run that GitHub will not start on
+/// its own. A dry run prints the body and leaves it there.
+let private finishPullRequest (plan : Plan) (pullRequest : int) (release : Release option) (body : string) =
     if dryRun then
         printfn $"\n%s{body}"
     else
@@ -620,8 +647,10 @@ let private finishPullRequest (plan : Plan) (pullRequest : int) (body : string) 
     let file = Path.GetTempFileName ()
     File.WriteAllText (file, body)
 
-    commit "Add the changelog entry" [ changelogFile ]
-    push plan
+    if Option.isSome release then
+        commit "Add the changelog entry" [ changelogFile ]
+        push plan
+
     gh [ "pr" ; "edit" ; string<int> pullRequest ; "--body-file" ; file ]
     File.Delete file
 
@@ -649,5 +678,12 @@ Format.format ()
 // The changelog entry links the pull request it lands in, so it cannot be written before that pull
 // request exists. Hence the second commit, and hence the body arriving after the fact.
 let pullRequest = openPullRequest plan
-let release, date, section = writeChangelog plan pullRequest
-finishPullRequest plan pullRequest (renderBody plan changes drift release date section)
+
+let release =
+    if needsRelease changes then
+        Some (writeChangelog plan pullRequest)
+    else
+        printfn $"CHANGELOG.md: left alone, %s{plan.Version} does not need a release."
+        None
+
+finishPullRequest plan pullRequest release (renderBody plan changes drift release)
