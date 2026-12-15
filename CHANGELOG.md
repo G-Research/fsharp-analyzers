@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.29.0] - 2026-12-15
+
+### Changed
+
+- Update FSharp.Analyzers.SDK to `0.43.1`. [#127](https://github.com/G-Research/fsharp-analyzers/pull/127)
+
 ## [0.28.0] - 2026-11-17
 
 ### Changed
